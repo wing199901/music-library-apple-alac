@@ -19,6 +19,11 @@ py scripts\m_to_alac.py M:\ D:\Music-ALAC
 python3 scripts/m_to_alac.py
 python3 scripts/m_to_alac.py --scan
 
+# Full backfill: convert lossless AND copy lossy verbatim.
+# Reads MASTER_ROOT / ALAC_ROOT from the environment (CLI --master-root / --alac-root are not used).
+# If ALAC_ROOT is unset, this path defaults to /music_alac (not /music-alac).
+python3 scripts/m_to_alac.py --m2a-scan
+
 # One album / files (still mapped under MASTER_ROOT)
 py scripts\m_to_alac.py M:\Artist\Album\track.flac
 ```
@@ -50,14 +55,18 @@ python3 /scripts/m_to_alac.py
 | | |
 | --- | --- |
 | Name | `m_to_alac` |
-| On | **On Release Import** and **On Upgrade** only |
+| On | **On Release Import**, **On Upgrade**, **On Rename**, and **On Track Retag** |
 | Test | must exit 0 (`m_to_alac: Test OK` on stdout; fails if ffmpeg/ffprobe missing) |
 
 Mount this repo’s `scripts/` at `/scripts` in Docker, and both music trees. `MASTER_ROOT` must be Lidarr’s library root (the prefix of `lidarr_addedtrackpaths`).
 
 On Import/Upgrade Lidarr sets `lidarr_eventtype=AlbumDownload` and `lidarr_addedtrackpaths` (pipe-separated). MusicBrainz **Release** ID is `lidarr_albumrelease_mbid` (not `lidarr_album_mbid`, which is the release group).
 
-Equivalent CLI flags: `--event AlbumDownload --added-tracks "a.flac|b.flac" --release-mbid <uuid>`.
+On Rename / On Track Retag Lidarr sets `lidarr_eventtype=Rename` or `TrackRetag`. Affected files come from `lidarr_addedtrackpaths`, `lidarr_renamedtrackpaths`, or `lidarr_retaggedtrackpaths`. If those are empty, the script falls back to `lidarr_artistpath` / `lidarr_albumpath` / `lidarr_trackfile_path` (that directory, and only if it sits under `MASTER_ROOT`). Other Lidarr events are ignored.
+
+If `ALAC_ROOT` is unset, TrackRetag / Rename default the mirror to `/music_alac`. Those events read `MASTER_ROOT` / `ALAC_ROOT` from the environment. Set both on the Lidarr process so they write the same tree as AlbumDownload.
+
+Equivalent CLI flags: `--event AlbumDownload --added-tracks "a.flac|b.flac" --release-mbid <uuid>`. `--event TrackRetag` and `--event Rename` use the Lidarr env payload above.
 
 Lidarr Connect has no env-var editor; pass `--master-root` / `--alac-root` in **Arguments**, or set `MASTER_ROOT` / `ALAC_ROOT` / `LOG_FILE` / `COVER_ART_ARCHIVE` on the Lidarr process/container.
 
@@ -66,7 +75,7 @@ Lidarr Connect has no env-var editor; pass `--master-root` / `--alac-root` in **
 | Env | Linux/Docker default | Windows default |
 | --- | --- | --- |
 | `MASTER_ROOT` | `/music` | `M:\` |
-| `ALAC_ROOT` | `/music-alac` | `D:\Music-ALAC` |
+| `ALAC_ROOT` | `/music-alac` (`--scan` / AlbumDownload / CLI). `--m2a-scan`, TrackRetag, and Rename default to `/music_alac` when unset | `D:\Music-ALAC` |
 | `LOG_FILE` | `$ALAC_ROOT/_m_to_alac.log` | `%ALAC_ROOT%\_m_to_alac.log` |
 | `COVER_ART_ARCHIVE` | `1` (set `0` to disable network art) | same |
 
@@ -78,9 +87,13 @@ Never point `ALAC_ROOT` at the FLAC/master tree.
 
 - Prefer `.flac`; other lossless (`.wav`, `.dsf`, `.ape`, …) only if needed
 - Never lossy → ALAC
+- `--scan` / AlbumDownload / CLI file args skip lossy sources
+- `--m2a-scan`, TrackRetag, and Rename copy `.mp3` / `.aac` / `.ogg` / `.opus` / `.wma` verbatim to the same relative path (never transcoded). Sidecar `.lrc` / `.cue` are copied when present. A newer mirror copy is left alone.
 - `ffmpeg -c:a alac -f mp4` → `*.partial.m4a` on the **same volume** as the destination, then replace `*.m4a`
 - Overlay: skip encode when the `.m4a` exists and is not older than the source
+- After convert, and after an overlay skip, embed a cover if the `.m4a` has none. Files that already have a cover are not rewritten.
 - Convert failure → exit 1; missing art → log `COVER_NONE` and still exit 0
+- `M2A_DRY_RUN=1` (also `true` / `yes`) logs `--m2a-scan` / TrackRetag / Rename actions without writing
 
 ## Cover embed priority
 
@@ -107,7 +120,7 @@ Never point `ALAC_ROOT` at the FLAC/master tree.
 5. Only if a MusicBrainz **Release** ID is available (Lidarr `lidarr_albumrelease_mbid`, or tags such as `MUSICBRAINZ_ALBUMID`): fetch `https://coverartarchive.org/release/<mbid>/front`. Never scrape random web images. Never use the release-group ID as a CAA `/release/` lookup.
 6. If still none: skip embed, log `COVER_NONE`, treat as non-fatal.
 
-Skip embed when the `.m4a` already has a video / attached-pic stream. Embed uses audio `-c:a copy` + `mjpeg` `attached_pic`.
+Skip embed when the `.m4a` already has a video / attached-pic stream. Embed uses audio `-c:a copy` + `mjpeg` `attached_pic`. Overlay skip still runs this check, so a skipped ALAC with no cover gets one. TrackRetag, Rename, and `--m2a-scan` use the same cover step after convert or skip.
 
 ## Tests (no copyrighted music)
 

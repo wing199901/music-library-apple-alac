@@ -11,7 +11,7 @@ Practical runbook for keeping **lossless masters** (e.g. Lidarr / FLAC) and feed
 
 ## What this is / isn’t
 
-- **Is:** convert lossless → ALAC, embed covers, Add Folder, Sync Library, tag/grouping fixes, Lidarr On Import/Upgrade hook
+- **Is:** convert lossless → ALAC, embed covers, Add Folder, Sync Library, tag/grouping fixes, Lidarr On Import / Upgrade / Rename / Track Retag hook, `--m2a-scan` backfill (lossy copied verbatim)
 - **Isn’t:** a guarantee that Apple’s cloud keeps your ALAC (unmatched uploads often become AAC 256); not a Navidrome/Jellyfin primary path
 
 ## Script
@@ -29,9 +29,12 @@ py scripts\m_to_alac.py
 #     or Path /usr/bin/python3  Arguments: /scripts/m_to_alac.py
 # Interactive:     py C:\path\to\scripts\m_to_alac.py
 #                  python3 /scripts/m_to_alac.py
+# Full backfill:   python3 /scripts/m_to_alac.py --m2a-scan
 ```
 
 Env: `MASTER_ROOT`, `ALAC_ROOT`, `LOG_FILE`, `COVER_ART_ARCHIVE`. Details: [scripts/README.md](./scripts/README.md).
+
+`--scan` / AlbumDownload / CLI file args convert lossless only. `--m2a-scan`, TrackRetag, and Rename convert lossless **and** copy lossy files verbatim. After convert, and when an existing ALAC is skipped, a missing cover is embedded; files that already have a cover are not rewritten.
 
 ## License
 
