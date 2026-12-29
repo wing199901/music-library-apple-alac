@@ -14,9 +14,9 @@ Reference campaign completed successfully after convert → verify → cover emb
 | Cross-device playback | Apple Music app + **Sync Library ON** (Navidrome/Jellyfin deferred) |
 | Masters | Lidarr FLAC (and other lossless) under `M:\` — do **not** mix ALAC into this tree |
 | Apple feed tree | Parallel mirror `D:\Music-ALAC\<same relative path>\*.m4a` |
-| Convert | Lossless → ALAC only (`ffmpeg -c:a alac`). Never MP3/AAC → ALAC |
+| Convert | Lossless → ALAC only (`ffmpeg -c:a alac`). Never MP3/AAC → ALAC. `--m2a-scan` / TrackRetag / Rename copy lossy files verbatim |
 | Ingest | Windows Music **File → Add Folder to Library…** on `D:\Music-ALAC` (still manual after Lidarr imports) |
-| Continuous import | Lidarr Custom Script `scripts/m_to_alac.py` (On Release Import / On Upgrade) writes the same relative path under `ALAC_ROOT` |
+| Continuous import | Lidarr Custom Script `scripts/m_to_alac.py` (On Release Import / On Upgrade / On Rename / On Track Retag) writes the same relative path under `ALAC_ROOT` |
 | Copy to Media folder | Prefer **OFF** (keep files on `D:\`) |
 | Cloud reality | Catalog-matched → often Apple’s file; unmatched uploads → often **AAC 256** in the cloud |
 
@@ -75,6 +75,7 @@ ffmpeg … -c:a alac -f mp4  <stem>.partial.m4a
 then rename/replace to .m4a
 Skip lossy sources. Prefer .flac per stem; else other lossless.
 Overlay: skip if DST exists and not older than SRC.
+`--m2a-scan` also copies lossy files verbatim (never transcoded).
 ```
 
 One CLI: [scripts/m_to_alac.py](./scripts/m_to_alac.py).
@@ -108,7 +109,7 @@ Then:
 2. Replace on **same drive** (temp next to the target)
 3. Re-Add in Music if UI still shows blanks
 
-`scripts/m_to_alac.py` runs this after each convert (bulk and Lidarr).
+`scripts/m_to_alac.py` runs this after each convert (bulk, Lidarr AlbumDownload, TrackRetag, Rename, and `--m2a-scan`). Overlay skip still embeds a cover when the existing ALAC has none. Files that already have a cover are not rewritten.
 
 ### C. Apple Music (Windows)
 
@@ -135,10 +136,12 @@ After the one-shot campaign, keep the ALAC mirror in sync as Lidarr imports or u
    - Windows Path: `C:\path\to\scripts\m_to_alac.py` (or Path `py.exe` / `python.exe`, Arguments `C:\path\to\scripts\m_to_alac.py`)
    - Docker Path: `/scripts/m_to_alac.py` (or Path `/usr/bin/python3`, Arguments `/scripts/m_to_alac.py`)
    - Optional Arguments: `--master-root M:\ --alac-root D:\Music-ALAC` (Docker: `--master-root /music --alac-root /music-alac`)
-   - Enable **On Release Import** and **On Upgrade**. Test must exit 0 (`m_to_alac: Test OK`).
+   - Enable **On Release Import**, **On Upgrade**, **On Rename**, and **On Track Retag**. Test must exit 0 (`m_to_alac: Test OK`).
    - Interactive equivalents: `py C:\path\to\scripts\m_to_alac.py` and `python3 /scripts/m_to_alac.py`.
-4. The script converts `lidarr_addedtrackpaths` (prefer `.flac`; skip lossy) to the same relative path under `ALAC_ROOT` as `.m4a`, then embeds cover using the priority in **B**. Same via CLI `--event` / `--added-tracks` / `--release-mbid`.
-5. Log file: `$ALAC_ROOT/_m_to_alac.log` (override with `LOG_FILE`). `COVER_ART_ARCHIVE=0` disables Cover Art Archive. Missing art logs `COVER_NONE` and does **not** fail the import.
+   - Full backfill including lossy copy: `python3 /scripts/m_to_alac.py --m2a-scan` (set `ALAC_ROOT`; if unset, this path defaults to `/music_alac`).
+4. AlbumDownload converts `lidarr_addedtrackpaths` (prefer `.flac`; skip lossy) to the same relative path under `ALAC_ROOT` as `.m4a`, then embeds cover using the priority in **B**. Same via CLI `--event` / `--added-tracks` / `--release-mbid`.
+   TrackRetag / Rename process the Lidarr payload paths (`lidarr_addedtrackpaths`, `lidarr_renamedtrackpaths`, `lidarr_retaggedtrackpaths`), or a bounded artist/album directory fallback. Lossless is converted to `.m4a`; lossy is copied verbatim. Cover embed runs after convert and after skip when the ALAC has no cover.
+5. Log file: `$ALAC_ROOT/_m_to_alac.log` (override with `LOG_FILE`). `COVER_ART_ARCHIVE=0` disables Cover Art Archive. Missing art logs `COVER_NONE` and does **not** fail the import. Overlay skip still adds a missing cover; existing covers are left unchanged.
 6. **Apple Music is still manual:** File → Add Folder to Library on the ALAC root (or Delete from Library + re-Add for that album). Sync Library does not watch the folder by itself.
 
 Details: [scripts/README.md](./scripts/README.md).

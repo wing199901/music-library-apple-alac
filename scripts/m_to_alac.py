@@ -682,6 +682,29 @@ def embed_cover(dest, cover):
         return False
 
 
+def ensure_cover(src, dest):
+    """Embed a cover only when the destination ALAC does not already have one."""
+    global COVER_OK, COVER_SKIP, COVER_NONE, COVER_FAIL
+    if has_video_stream(dest):
+        log("COVER_SKIP already has video/attached pic: %s" % dest)
+        COVER_SKIP += 1
+        return
+
+    kind, cover = find_cover(src)
+    if kind == "none" or cover is None:
+        log("COVER_NONE no art for %s (convert ok; missing art non-fatal)" % dest)
+        COVER_NONE += 1
+        return
+
+    log("COVER_EMBED kind=%s cover=%s dest=%s" % (kind, cover, dest))
+    if embed_cover(dest, cover):
+        COVER_OK += 1
+        log("COVER_OK kind=%s dest=%s" % (kind, dest))
+    else:
+        log("COVER_FAIL kind=%s dest=%s (convert kept; embed non-fatal)" % (kind, dest))
+        COVER_FAIL += 1
+
+
 def process_source(raw):
     global CONVERT_OK, CONVERT_SKIP, CONVERT_FAIL, OUTSIDE_MASTER
     global COVER_OK, COVER_SKIP, COVER_NONE, COVER_FAIL
@@ -723,24 +746,7 @@ def process_source(raw):
         CONVERT_SKIP += 1
         log("SKIP_UPTODATE %s" % dest)
 
-    if has_video_stream(dest):
-        log("COVER_SKIP already has video/attached pic: %s" % dest)
-        COVER_SKIP += 1
-        return
-
-    kind, cover = find_cover(src)
-    if kind == "none" or cover is None:
-        log("COVER_NONE no art for %s (convert ok; missing art non-fatal)" % dest)
-        COVER_NONE += 1
-        return
-
-    log("COVER_EMBED kind=%s cover=%s dest=%s" % (kind, cover, dest))
-    if embed_cover(dest, cover):
-        COVER_OK += 1
-        log("COVER_OK kind=%s dest=%s" % (kind, dest))
-    else:
-        log("COVER_FAIL kind=%s dest=%s (convert kept; embed non-fatal)" % (kind, dest))
-        COVER_FAIL += 1
+    ensure_cover(src, dest)
 
 
 def process_path_arg(path):
@@ -840,7 +846,422 @@ def looks_like_audio(path):
     return is_lossy(path) or is_lossless(path)
 
 
+
+
+# ===========================================================================
+# BEGIN m2a_patch_20261029  (lossy mirror copy + retag/rename handling)
+# ---------------------------------------------------------------------------
+# Added so that /music_alac is a complete Apple Music import source:
+#   * lossy files (mp3/aac/ogg/opus/wma) are COPIED verbatim to the mirror at
+#     the same relative path. Never transcoded.
+#   * FLAC / lossless keep the existing ffmpeg -> ALAC path, unchanged.
+#   * TrackRetag / Rename are no longer discarded: the affected files come
+#     from the Lidarr payload, with a bounded per-artist/album fallback.
+# Everything here is self-contained: it re-derives MASTER_ROOT / ALAC_ROOT
+# from the environment and never relies on main()'s local variables.
+# ===========================================================================
+M2A_LOSSY_EXT = frozenset((".mp3", ".aac", ".ogg", ".opus", ".wma"))
+
+# Never mirror these, whatever the host's SKIP_DIR_NAMES says. Synology keeps
+# deleted files under /music/#recycle; mirroring it would invent fake artists.
+M2A_NEVER_MIRROR = frozenset(("#recycle", "$recycle.bin", "recycler",
+                              "@eadir", ".trashes", ".trash",
+                              "system volume information"))
+
+
+def m2a_in_never_mirror(path, root):
+    """True when any directory component under root is a never-mirror dir."""
+    try:
+        rel = Path(path).relative_to(Path(root))
+    except ValueError:
+        return False
+    parts = [p.lower() for p in rel.parts[:-1]]
+    return any(p in M2A_NEVER_MIRROR or p.startswith(".") for p in parts)
+
+
+def m2a_lossless_ext():
+    """Lossless source extensions, tolerant of the host script's own set."""
+    try:
+        return {".flac"} | set(OTHER_LOSSLESS)          # noqa: F821
+    except Exception:
+        return {".flac", ".dsf", ".dff", ".tak", ".ape", ".wav",
+                ".wv", ".aiff", ".aif", ".w64", ".tta"}
+
+
+def m2a_log_path(alac_root):
+    """Resolve the log path: host's log_file when set, else <alac>/_m_to_alac.log."""
+    try:
+        lf = log_file                                      # noqa: F821
+    except Exception:
+        lf = None
+    if lf:
+        return lf
+    try:
+        return str(Path(alac_root) / "_m_to_alac.log")
+    except Exception:
+        return "/music_alac/_m_to_alac.log"
+
+
+def m2a_log(msg, log_path=None):
+    """Log through the host logger when available, else append/print."""
+    if log_path is None:
+        log_path = m2a_log_path("/music_alac")
+    for args in ((msg, log_path), (msg,)):
+        try:
+            log(*args)                                    # noqa: F821
+            return
+        except TypeError:
+            continue
+        except Exception:
+            break
+    print(msg, flush=True)
+    try:
+        with open(log_path, "a", encoding="utf-8") as f:
+            f.write(msg + "\n")
+    except OSError:
+        pass
+
+
+def m2a_copy_one(src, dst, log_path=None):
+    """Copy one lossy file verbatim into the mirror. Atomic and idempotent.
+
+    Returns OK | SAME | CONFLICT | FAIL <detail>.
+    A file is never overwritten when the mirror copy is newer than the source.
+    """
+    src, dst = Path(src), Path(dst)
+    try:
+        sst = src.stat()
+    except OSError as e:
+        return "FAIL stat %s" % e
+    if dst.exists():
+        try:
+            dstt = dst.stat()
+            if dstt.st_size == sst.st_size:
+                return "SAME"
+            if dstt.st_mtime > sst.st_mtime:
+                m2a_log("COPY_CONFLICT dst newer than src, left alone: %s"
+                        % dst, log_path)
+                return "CONFLICT"
+        except OSError:
+            pass
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    tmp = dst.with_name(dst.name + ".m2a_partial")
+    try:
+        if tmp.exists():
+            tmp.unlink()
+        with open(src, "rb") as fsrc, open(tmp, "wb") as fdst:
+            shutil.copyfileobj(fsrc, fdst, 1024 * 1024)   # noqa: F821
+        shutil.copystat(src, tmp)                          # noqa: F821
+        tmp.replace(dst)                  # atomic: mirror never sees a partial
+    except Exception as e:
+        try:
+            if tmp.exists():
+                tmp.unlink()
+        except OSError:
+            pass
+        return "FAIL %s" % e
+    for side in (".lrc", ".cue"):
+        sc = src.with_suffix(side)
+        if sc.is_file():
+            try:
+                sd = dst.with_suffix(side)
+                if not sd.exists() or sd.stat().st_size != sc.stat().st_size:
+                    stmp = sd.with_name(sd.name + ".m2a_partial")
+                    shutil.copy2(sc, stmp)                 # noqa: F821
+                    stmp.replace(sd)
+            except OSError:
+                pass
+    return "OK"
+
+
+def m2a_iter_files(root):
+    """Media files under root that the mirror cares about."""
+    lossless = m2a_lossless_ext()
+    for dirpath, dirnames, filenames in os.walk(str(root)):
+        dirnames[:] = [d for d in dirnames if not should_skip_dir(d)]  # noqa: F821
+        dirnames[:] = [d for d in dirnames if d.lower() not in M2A_NEVER_MIRROR]
+        for fn in filenames:
+            if fn.startswith("."):
+                continue
+            if os.path.splitext(fn)[1].lower() in M2A_LOSSY_EXT | lossless:
+                yield Path(dirpath) / fn
+
+
+def m2a_dst_for(src, master_root, alac_root):
+    """Mirror path: lossy keeps its name, lossless becomes <stem>.m4a."""
+    src = Path(src)
+    try:
+        rel = src.relative_to(Path(master_root))
+    except ValueError:
+        return None
+    if src.suffix.lower() in M2A_LOSSY_EXT:
+        return Path(alac_root) / rel
+    return Path(alac_root) / rel.parent / (src.stem + ".m4a")
+
+
+def m2a_convert_one(src, dst, log_path):
+    """Call the host's convert_one, tolerating its real 2-arg signature.
+
+    Deployed host: convert_one(src, dest) -> True/False (no log arg).
+    Older/variant hosts took a third log argument. Normalised to OK | FAIL.
+    """
+    try:
+        nargs = convert_one.__code__.co_argcount                # noqa: F821
+    except Exception:
+        nargs = 3
+    if nargs >= 3:
+        res = convert_one(src, dst, log_path)                   # noqa: F821
+    else:
+        res = convert_one(src, dst)                             # noqa: F821
+    if res is True or res == "OK":
+        return "OK"
+    if res is False or res is None:
+        return "FAIL"
+    return str(res)
+
+
+def m2a_add_cover(src, dst, master_root, alac_root, log_path, counters):
+    """Share the normal cover step, including when --m2a-scan has no CFG."""
+    global CFG
+    cover_keys = ("cover_ok", "cover_skip", "cover_none", "cover_fail")
+    previous = CFG
+    temporary = None
+    try:
+        if CFG is None:
+            temporary = tempfile.mkdtemp(prefix="m-to-alac-cover.")
+            CFG = Config(
+                master_root=master_root,
+                alac_root=alac_root,
+                log_file=log_path,
+                ffmpeg=ffmpeg_bin(),
+                ffprobe=ffprobe_bin(),
+                curl_bin=env_first("CURL_BIN"),
+                cover_art_archive=env_first("COVER_ART_ARCHIVE") != "0",
+                release_mbid="",
+                work_dir=temporary,
+                quiet=False,
+                caa_url=env_first("CAA_RELEASE_URL") or DEFAULT_CAA_URL,
+            )
+        before = (COVER_OK, COVER_SKIP, COVER_NONE, COVER_FAIL)
+        safe_master = not under_root(dst, master_root) and _resolved(dst) != _resolved(src)
+        if not safe_master or not under_root(dst, alac_root):
+            m2a_log("COVER_FAIL refused unsafe destination: %s" % dst, log_path)
+            counters["cover_fail"] = counters.get("cover_fail", 0) + 1
+            return
+        try:
+            ensure_cover(src, dst)
+        except OSError as exc:
+            m2a_log("COVER_FAIL detail=%s dest=%s (convert kept; embed non-fatal)" % (exc, dst), log_path)
+            counters["cover_fail"] = counters.get("cover_fail", 0) + 1
+        after = (COVER_OK, COVER_SKIP, COVER_NONE, COVER_FAIL)
+        for key, b, a in zip(cover_keys, before, after):
+            if a != b:
+                counters[key] = counters.get(key, 0) + (a - b)
+    finally:
+        if temporary is not None:
+            CFG = previous
+            cleanup_work(temporary)
+
+
+def m2a_process(files, master_root, alac_root, log_path, counters, dry_run=False):
+    """Copy lossy / convert lossless for an explicit file list."""
+    lossless = m2a_lossless_ext()
+
+    def add_cover(src, dst):
+        m2a_add_cover(src, dst, master_root, alac_root, log_path, counters)
+
+    for src in files:
+        src = Path(src)
+        if not src.is_file():
+            m2a_log("SKIP_MISSING %s" % src, log_path)
+            counters["skip"] += 1
+            continue
+        if m2a_in_never_mirror(src, master_root):
+            m2a_log("SKIP_RECYCLE %s" % src, log_path)
+            counters["skip"] += 1
+            continue
+        dst = m2a_dst_for(src, master_root, alac_root)
+        if dst is None:
+            m2a_log("OUTSIDE %s" % src, log_path)
+            counters["outside"] += 1
+            continue
+        ext = src.suffix.lower()
+        if ext in M2A_LOSSY_EXT:
+            res = "DRY" if dry_run else m2a_copy_one(src, dst, log_path)
+            if res == "OK":
+                m2a_log("COPY_LOSSY %s -> %s" % (src, dst), log_path)
+                counters["ok"] += 1
+            elif res == "DRY":
+                m2a_log("COPY_LOSSY_DRY %s -> %s" % (src, dst), log_path)
+                counters["ok"] += 1
+            elif res == "SAME":
+                m2a_log("SKIP_EXISTS %s" % dst, log_path)
+                counters["skip"] += 1
+            elif res == "CONFLICT":
+                counters["skip"] += 1
+            else:
+                m2a_log("COPY_FAIL %s (%s)" % (src, res), log_path)
+                counters["fail"] += 1
+            continue
+        if ext in lossless:
+            if not needs_convert(src, dst):                # noqa: F821
+                m2a_log("SKIP_EXISTS %s" % dst, log_path)
+                counters["skip"] += 1
+                if not dry_run:
+                    add_cover(src, dst)
+                elif not has_video_stream(dst):
+                    m2a_log("COVER_DRY missing cover: %s" % dst, log_path)
+                continue
+            if dry_run:
+                m2a_log("CONV_DRY %s -> %s" % (src, dst), log_path)
+                counters["ok"] += 1
+                continue
+            result = m2a_convert_one(src, dst, log_path)
+            if result == "OK":
+                m2a_log("CONV_OK %s -> %s" % (src, dst), log_path)
+                counters["ok"] += 1
+                add_cover(src, dst)
+            else:
+                m2a_log("CONV_FAIL %s (%s)" % (src, result), log_path)
+                counters["fail"] += 1
+            continue
+        m2a_log("SKIP_UNSUPPORTED %s" % src, log_path)
+        counters["skip"] += 1
+    return counters
+
+
+def m2a_files_from_payload(master_root, alac_root, log_path=None):
+    """Resolve affected files for a retag/rename event. Returns (files, how)."""
+    for key in ("lidarr_addedtrackpaths", "lidarr_renamedtrackpaths",
+                "lidarr_retaggedtrackpaths"):
+        raw = env_first(key)                               # noqa: F821
+        if not raw:
+            continue
+        files = []
+        for part in [p for p in raw.replace("\n", "|").split("|") if p.strip()]:
+            cand = Path(part.strip())
+            if cand.suffix.lower() in M2A_LOSSY_EXT | m2a_lossless_ext():
+                files.append(cand)
+        if files:
+            m2a_log("PAYLOAD files=%d source=%s" % (len(files), key), log_path)
+            return files, "payload:%s" % key
+        m2a_log("PAYLOAD_USELESS %s (no audio paths)" % key, log_path)
+
+    scope = None
+    for key in ("lidarr_artistpath", "lidarr_albumpath", "lidarr_trackfile_path"):
+        val = env_first(key)                               # noqa: F821
+        if val:
+            p = Path(val)
+            scope = p if p.is_dir() else p.parent
+            m2a_log("PAYLOAD_SCOPE %s=%s" % (key, scope), log_path)
+            break
+    if scope is not None and Path(scope).is_dir():
+        try:
+            Path(scope).resolve().relative_to(Path(master_root).resolve())
+        except ValueError:
+            m2a_log("SCOPE_OUTSIDE %s" % scope, log_path)
+            return [], "no_scope"
+        files = list(m2a_iter_files(scope))
+        m2a_log("FALLBACK_SCOPE dir=%s files=%d" % (scope, len(files)), log_path)
+        return files, "fallback_scope:%s" % scope
+
+    m2a_log("NO_SCOPE no payload paths and no artist/album scope; "
+            "use --scan for a full backfill", log_path)
+    return [], "no_scope"
+
+
+def m2a_start_already_logged(lp, event):
+    """True when the host dispatcher already wrote START for this event.
+
+    Read the last few non-empty log lines and look for a START line naming the
+    same event. This keeps the log format to a single START per run without
+    depending on where in main() the host writes it.
+    """
+    try:
+        with open(lp, "rb") as f:
+            f.seek(0, os.SEEK_END)
+            size = f.tell()
+            f.seek(max(0, size - 4096))
+            tail = f.read().decode("utf-8", "replace")
+    except OSError:
+        return False
+    lines = [ln for ln in tail.splitlines() if ln.strip()][-5:]
+    for ln in reversed(lines):
+        if "START " in ln:
+            return ("event=%s" % event) in ln
+        if "DONE " in ln:
+            return False
+    return False
+
+
+def m2a_process_event_retag_rename(event, start_logged=None):
+    """Entry point for TrackRetag / Rename.
+
+    Emits the affected-file analysis, the per-file work lines and a DONE line
+    in the host's existing format. START is written only when the dispatcher
+    has not already written it for this event.
+    """
+    master_root = Path(env_first("MASTER_ROOT", "master_root") or "/music")
+    alac_root = Path(env_first("ALAC_ROOT", "alac_root") or "/music_alac")
+    lp = m2a_log_path(alac_root)
+    if start_logged is None:
+        start_logged = m2a_start_already_logged(lp, event)
+    if not start_logged:
+        m2a_log("START version=1.0.0 master=%s alac=%s event=%s"
+                % (master_root, alac_root, event), lp)
+    counters = {"ok": 0, "skip": 0, "fail": 0, "outside": 0,
+                "cover_ok": 0, "cover_skip": 0, "cover_none": 0,
+                "cover_fail": 0}
+    files, how = m2a_files_from_payload(master_root, alac_root, lp)
+    m2a_log("EVENT_PATH %s -> %s (%d files)" % (event, how, len(files)), lp)
+    try:
+        dry = str(env_first("M2A_DRY_RUN") or "").strip() in ("1", "true", "yes")
+    except Exception:
+        dry = False
+    m2a_process(files, master_root, alac_root, lp, counters, dry_run=dry)
+    m2a_log("DONE ok=%(ok)d skip=%(skip)d fail=%(fail)d outside=%(outside)d "
+            "cover_ok=%(cover_ok)d cover_skip=%(cover_skip)d "
+            "cover_none=%(cover_none)d cover_fail=%(cover_fail)d" % counters, lp)
+    return 1 if counters["fail"] else 0
+def m2a_scan_cli(master_root=None, alac_root=None):
+    """Full backfill: convert every lossless AND copy every lossy into the mirror.
+
+    Reached via --m2a-scan, so it never depends on what the host's own --scan
+    does (that one is left exactly as it was).
+    """
+    master_root = Path(master_root or env_first("MASTER_ROOT", "master_root") or "/music")
+    alac_root = Path(alac_root or env_first("ALAC_ROOT", "alac_root") or "/music_alac")
+    lp = m2a_log_path(alac_root)
+    if not m2a_start_already_logged(lp, "Scan"):
+        m2a_log("START version=1.0.0 master=%s alac=%s event=Scan"
+                % (master_root, alac_root), lp)
+    counters = {"ok": 0, "skip": 0, "fail": 0, "outside": 0,
+                "cover_ok": 0, "cover_skip": 0, "cover_none": 0,
+                "cover_fail": 0}
+    files = list(m2a_iter_files(master_root))
+    m2a_log("SCAN files=%d master=%s" % (len(files), master_root), lp)
+    try:
+        dry = str(env_first("M2A_DRY_RUN") or "").strip() in ("1", "true", "yes")
+    except Exception:
+        dry = False
+    if dry:
+        m2a_log("SCAN_DRY_RUN on", lp)
+    m2a_process(files, master_root, alac_root, lp, counters, dry_run=dry)
+    m2a_log("DONE ok=%(ok)d skip=%(skip)d fail=%(fail)d outside=%(outside)d "
+            "cover_ok=%(cover_ok)d cover_skip=%(cover_skip)d "
+            "cover_none=%(cover_none)d cover_fail=%(cover_fail)d" % counters, lp)
+    return 1 if counters["fail"] else 0
+
+
+# ===========================================================================
+# END m2a_patch_20261029
+# ===========================================================================
+
+
 def main(argv=None):
+    # patched 2026-10-29: full backfill that also copies lossy files
+    if "--m2a-scan" in sys.argv:
+        return m2a_scan_cli()
     global CONVERT_OK, CONVERT_SKIP, CONVERT_FAIL, OUTSIDE_MASTER
     global COVER_OK, COVER_SKIP, COVER_NONE, COVER_FAIL
     CONVERT_OK = CONVERT_SKIP = CONVERT_FAIL = OUTSIDE_MASTER = 0
@@ -911,6 +1332,9 @@ def main(argv=None):
         elif paths:
             for a in paths:
                 process_path_arg(a)
+        elif event in ("TrackRetag", "Rename"):
+            # patched 2026-10-29: process only the affected files
+            return m2a_process_event_retag_rename(event)
         elif event:
             log("IGNORE event=%s (only AlbumDownload / Test / CLI)" % event)
             return 0
